@@ -1,0 +1,23 @@
+{
+  "interval": 2,
+  "timeout": 1,
+  "slow_ms": 100,
+  "out_dir": "logs",
+  "targets": [
+    {"name": "router", "host": "192.168.1.1"},
+    {"name": "internet", "host": "1.1.1.1"},
+    {"name": "camera", "host": "192.168.1.50"}
+  ],
+  "sources": [
+    {"name": "eth", "interface": "Ethernet"},
+    {"name": "wifi", "interface": "Wi-Fi"}
+  ],
+  "dns": [
+    {"name": "router", "server": "192.168.1.1"},
+    {"name": "cloudflare", "server": "1.1.1.1"}
+  ],
+  "dns_query": "example.com",
+  "wifi": true,
+  "speed": {"every": 600},
+  "keep_awake": false
+}
