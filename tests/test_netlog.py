@@ -54,6 +54,20 @@ LINUX_LOST = """PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.
 --- 1.1.1.1 ping statistics ---
 1 packets transmitted, 0 received, 100% packet loss, time 0ms
 """
+# Captured from iputils ping on Ubuntu 24.04; each of these exits with code 2.
+LINUX_UNKNOWN_HOST = "ping: no-such-host.invalid: Name or service not known\n"
+LINUX_NO_ROUTE = "ping: connect: Network is unreachable\n"
+LINUX_NO_DEVICE = "ping: SO_BINDTODEVICE wlan9: No such device\n"
+# English-language Windows wording, written out rather than captured on a machine.
+# Windows exits with code 1 for these, the same as for a plain timeout.
+WINDOWS_GENERAL_FAILURE = """
+Pinging 192.168.1.1 from 192.168.1.20 with 32 bytes of data:
+PING: transmit failed. General failure.
+
+Ping statistics for 192.168.1.1:
+    Packets: Sent = 1, Received = 0, Lost = 1 (100% loss),
+"""
+WINDOWS_UNKNOWN_HOST = "Ping request could not find host nosuch.invalid. Please check the name and try again.\n"
 MACOS_REPLY = """PING 1.1.1.1 (1.1.1.1): 56 data bytes
 64 bytes from 1.1.1.1: icmp_seq=0 ttl=57 time=12.345 ms
 
@@ -177,6 +191,30 @@ class PingTests(unittest.TestCase):
             self.assertEqual(netlog.ping_once("h"), "TIMEOUT")
         with mock.patch.object(netlog, "_run", return_value=(-1, "")):
             self.assertEqual(netlog.ping_once("h"), "ERR")
+
+    def test_a_ping_that_was_never_sent_is_not_a_timeout(self):
+        """A bad name, no route or a missing adapter is this machine's fault,
+        so it must not be logged as the target failing to answer."""
+        cases = [  # (system, exit code, output, expected)
+            ("Linux", 2, LINUX_UNKNOWN_HOST, "ERR"),
+            ("Linux", 2, LINUX_NO_ROUTE, "ERR"),
+            ("Linux", 2, LINUX_NO_DEVICE, "ERR"),
+            ("Linux", 1, LINUX_LOST, "TIMEOUT"),
+            ("Windows", 1, WINDOWS_GENERAL_FAILURE, "ERR"),
+            ("Windows", 1, WINDOWS_UNKNOWN_HOST, "ERR"),
+            ("Windows", 1, WINDOWS_TIMEOUT, "TIMEOUT"),
+            ("Windows", 0, WINDOWS_UNREACHABLE, "TIMEOUT"),
+            ("Darwin", 68, "ping: cannot resolve nosuch.invalid: Unknown host\n", "ERR"),
+            ("Darwin", 2, "", "TIMEOUT"),
+        ]
+        for system, rc, text, expected in cases:
+            with mock.patch.object(netlog, "SYSTEM", system), \
+                    mock.patch.object(netlog, "_run", return_value=(rc, text)):
+                self.assertEqual(netlog.ping_once("h"), expected, (system, rc, text))
+        # a reply is a reply, whatever the exit code
+        with mock.patch.object(netlog, "SYSTEM", "Linux"), \
+                mock.patch.object(netlog, "_run", return_value=(2, LINUX_REPLY)):
+            self.assertEqual(netlog.ping_once("h"), 0.14)
 
     def test_source_without_address(self):
         sources = netlog.Sources([{"name": "wifi", "interface": "Wi-Fi"}])
@@ -307,6 +345,21 @@ class WifiTests(unittest.TestCase):
                 mock.patch.object(netlog, "_run", return_value=(0, NETSH_ADDRESSES)):
             self.assertEqual(netlog.iface_ip("Ethernet 2"), "192.168.1.20")
 
+    def test_windows_says_when_location_services_hide_the_link(self):
+        # Wording as reported for Windows 11 24H2 with Location services off; not captured on a machine.
+        notice = ("Network shell commands need location permission to access WLAN information. "
+                  "Turn on Location services on the Location page in Privacy & security settings.\n")
+        with mock.patch.object(netlog, "SYSTEM", "Windows"):
+            with mock.patch.object(netlog, "_run", return_value=(1, notice)):
+                self.assertIn("Location services", netlog.wifi_withheld())
+            with mock.patch.object(netlog, "_run", return_value=(0, NETSH_WLAN)):
+                self.assertIsNone(netlog.wifi_withheld())
+            with mock.patch.object(netlog, "_run",
+                                   return_value=(1, "There is no wireless interface on the system.\n")):
+                self.assertIsNone(netlog.wifi_withheld())
+        with mock.patch.object(netlog, "SYSTEM", "Linux"):
+            self.assertIsNone(netlog.wifi_withheld())
+
     def test_route_print_picks_lowest_metric_gateway(self):
         self.assertEqual(netlog.parse_route_print(ROUTE_PRINT), "192.168.1.1")
         self.assertIsNone(netlog.parse_route_print(""))
@@ -371,7 +424,8 @@ class SpeedTests(unittest.TestCase):
         self.assertEqual(netlog.speed_up("http://127.0.0.1:9/x", 10, timeout=1), "FAIL")
 
     def test_round_names_columns_by_source(self):
-        cfg = _config(source=["eth=127.0.0.1"], speed_every=600)
+        with mock.patch.object(netlog, "SYSTEM", "Windows"):  # where a source may be an address
+            cfg = _config(source=["eth=127.0.0.1"], speed_every=600)
         cfg["speed"].update(down_url=self.base + "/__down?bytes=100000", up_url=self.base + "/__up",
                             up_bytes=50000)
         row = netlog.speed_round(cfg, netlog.Sources(cfg["sources"]))
@@ -389,9 +443,10 @@ def _config(**flags):
 
 class ConfigTests(unittest.TestCase):
     def test_flags(self):
-        cfg = _config(target=["router=192.168.1.1", "net=1.1.1.1"],
-                      source=["eth=Ethernet 2", "wifi=192.168.1.30"], dns=["router=192.168.1.1"],
-                      interval=5, no_wifi=True)
+        with mock.patch.object(netlog, "SYSTEM", "Windows"):
+            cfg = _config(target=["router=192.168.1.1", "net=1.1.1.1"],
+                          source=["eth=Ethernet 2", "wifi=192.168.1.30"], dns=["router=192.168.1.1"],
+                          interval=5, no_wifi=True)
         self.assertEqual(cfg["sources"], [{"name": "eth", "interface": "Ethernet 2"},
                                           {"name": "wifi", "ip": "192.168.1.30"}])
         self.assertEqual(netlog.ping_columns(cfg), ["eth_router_ms", "eth_net_ms", "wifi_router_ms",
@@ -414,6 +469,37 @@ class ConfigTests(unittest.TestCase):
         path = os.path.join(os.path.dirname(os.path.abspath(netlog.__file__)), "config.example.json")
         cfg = _config(config=path)
         self.assertTrue(cfg["targets"])
+        # Copying the example must not switch on something that uses gigabytes a day.
+        self.assertIsNone(cfg["speed"])
+
+    def test_a_source_must_be_an_interface_name_outside_windows(self):
+        """Only Windows chooses the adapter from the source address. On Linux
+        an address-only source sent every ping out of the default adapter and
+        reported a dead Wi-Fi link as healthy."""
+        for system in ("Linux", "Darwin"):
+            with mock.patch.object(netlog, "SYSTEM", system):
+                with self.assertRaises(SystemExit) as caught:
+                    _config(target=["r=10.0.0.1"], source=["wifi=192.168.1.30"])
+                self.assertIn("interface name", str(caught.exception))
+                cfg = _config(target=["r=10.0.0.1"], source=["wifi=wlan0"])
+                self.assertEqual(cfg["sources"], [{"name": "wifi", "interface": "wlan0"}])
+        with mock.patch.object(netlog, "SYSTEM", "Windows"):
+            cfg = _config(target=["r=10.0.0.1"], source=["wifi=192.168.1.30"])
+            self.assertEqual(cfg["sources"], [{"name": "wifi", "ip": "192.168.1.30"}])
+
+    def test_linux_is_warned_about_two_adapters_on_one_network(self):
+        # The note is worded "if ...": whether they share a network is not checked.
+        both = [{"name": "eth", "interface": "eth0"}, {"name": "wifi", "interface": "wlan0"}]
+        with mock.patch.object(netlog, "SYSTEM", "Linux"):
+            with mock.patch.object(netlog, "_sysctl", return_value=0):
+                self.assertIn("arp_ignore=1", netlog.arp_note(both))
+                self.assertIsNone(netlog.arp_note(both[:1]))       # one adapter cannot be confused
+            with mock.patch.object(netlog, "_sysctl", return_value=1):
+                self.assertIsNone(netlog.arp_note(both))            # already set
+            with mock.patch.object(netlog, "_sysctl", return_value=None):
+                self.assertIsNone(netlog.arp_note(both))            # cannot tell, so say nothing
+        with mock.patch.object(netlog, "SYSTEM", "Windows"), mock.patch.object(netlog, "_sysctl", return_value=0):
+            self.assertIsNone(netlog.arp_note(both))
 
     def test_rejects_bad_input(self):
         for flags in (dict(target=["nohost"]), dict(target=["bad name=1.1.1.1"]),
@@ -469,6 +555,27 @@ class RunTests(unittest.TestCase):
             with open(paths[0], newline="") as fh:
                 self.assertEqual(next(csv.DictReader(fh))["a_ms"], "ERR")
 
+    def test_a_fatal_error_is_recorded_before_the_logger_stops(self):
+        """Unattended, the console is gone by the time anyone looks, so the
+        reason has to reach events.log."""
+        real_write, calls = netlog.CsvLog.write, []
+
+        def failing(log, when, row):
+            calls.append(1)
+            if len(calls) > 2:
+                raise OSError(28, "No space left on device")
+            real_write(log, when, row)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(target=["a=10.0.0.1"], interval=0.02, timeout=0.01, out=tmp, no_wifi=True)
+            with mock.patch.object(netlog, "ping_once", return_value=1), \
+                    mock.patch.object(netlog.CsvLog, "write", failing), \
+                    self.assertRaises(OSError):
+                netlog.cmd_run(cfg, duration=5, out=io.StringIO())
+            with open(os.path.join(tmp, "events.log")) as fh:
+                text = fh.read()
+        self.assertIn("logger stopped by an error after 2 rows: OSError: [Errno 28] No space left on device", text)
+
     def test_new_file_at_midnight(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = netlog.CsvLog(tmp, "ping", ["timestamp", "a_ms"])
@@ -500,14 +607,32 @@ class EventTests(unittest.TestCase):
         lines, events = self._feed([1, "TIMEOUT", "TIMEOUT", "TIMEOUT", 1, 1, 1, 1, 1, 1])
         self.assertEqual(lines, [
             "2026-01-01 12:00:04  event detected - no reply, a_ms",
-            "2026-01-01 12:00:16  cleared - no reply, a_ms (lasted about 2s)",
+            "2026-01-01 12:00:16  cleared - no reply, a_ms (lasted about 4s)",  # 12:00:02 to 12:00:06
         ])
         self.assertEqual(events.active, {})
 
     def test_slow_event_reports_the_worst_reading(self):
         lines, _ = self._feed([150, 300, 900, 120] + [5] * 5)
         self.assertEqual(lines[0], "2026-01-01 12:00:02  event detected - slow, a_ms: 300 ms")
-        self.assertEqual(lines[1], "2026-01-01 12:00:16  cleared - slow, a_ms (lasted about 4s, worst 900 ms)")
+        self.assertEqual(lines[1], "2026-01-01 12:00:16  cleared - slow, a_ms (lasted about 6s, worst 900 ms)")
+
+    def test_the_reading_that_began_an_event_counts_toward_it(self):
+        """Two readings start an event, but the first of them is part of it
+        and is often the worst. It used to be dropped: "worst 105 ms"."""
+        lines, _ = self._feed([1200, 105, 1, 1, 1, 1, 1])
+        self.assertEqual(lines[1], "2026-01-01 12:00:12  cleared - slow, a_ms (lasted about 2s, worst 1200 ms)")
+        lines, _ = self._feed([1200, 1, 105, 110, 1, 1, 1, 1, 1])     # the lone 1200 is not part of the later event
+        self.assertEqual(lines[1], "2026-01-01 12:00:16  cleared - slow, a_ms (lasted about 2s, worst 110 ms)")
+
+    def test_an_error_reply_and_a_probe_that_never_ran_are_not_called_no_reply(self):
+        lines, events = self._feed(["FAIL", "FAIL", 7, 7, 7, 7, 7])
+        self.assertEqual([line.split("  ", 1)[1] for line in lines],
+                         ["event detected - error reply, a_ms", "cleared - error reply, a_ms (lasted about 2s)"])
+        lines, events = self._feed(["ERR", "ERR", "ERR", 7, 7, 7, 7, 7])
+        self.assertEqual([line.split("  ", 1)[1] for line in lines],
+                         ["event detected - probe could not run, a_ms",
+                          "cleared - probe could not run, a_ms (lasted about 4s)"])
+        self.assertEqual(events.active, {})
 
     def test_slow_event_stays_open_through_losses(self):
         lines, events = self._feed([150, 300] + ["TIMEOUT"] * 8)
@@ -593,16 +718,53 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(netlog.column_stats([])["median"], None)
 
     def test_together(self):
+        secs = [2.0 * i for i in range(100)]
         a = [False] * 100
         b = [False] * 100
         for i in (10, 40, 70):
             a[i] = True
             b[i + 1] = True
         b[90] = True
-        share, base = netlog.together(a, b, 2)
+        share, base, occasions, shared = netlog.together(secs, a, b, 4.0)
         self.assertEqual(share, 1.0)
         self.assertAlmostEqual(base, 0.20)
-        self.assertIsNone(netlog.together([False] * 5, [True] * 5, 1))
+        self.assertEqual((occasions, shared), (3, 3))
+        self.assertIsNone(netlog.together(secs[:5], [False] * 5, [True] * 5, 2.0))
+
+    def test_together_measures_seconds_not_rows(self):
+        """Either side of a logging gap two rows are neighbours in the file
+        and a minute apart in time. Exactly four seconds apart still counts."""
+        secs = [0.0, 2.0, 4.0, 66.0, 68.0, 70.0, 74.0]
+        a = [False, False, True, False, False, True, False]
+        b = [False, False, False, True, False, False, True]
+        share = netlog.together(secs, a, b, 4.0)[0]
+        self.assertEqual(share, 0.5)    # 70 and 74 match; 4 and 66 do not
+        self.assertEqual(netlog.near(secs, b, 4.0), [False, False, False, True, True, True, True])
+
+    def test_together_ignores_rows_where_a_column_was_not_logged(self):
+        """Older rows from before a target was added used to count as "fine",
+        which shrank the comparison figure and made unrelated targets look linked."""
+        secs = [2.0 * i for i in range(100)]
+        b = [i % 10 == 4 for i in range(100)]
+        a = [i % 20 == 4 or i % 20 == 17 for i in range(100)]
+        alone = netlog.together(secs, a, b, 4.0)
+        older = [-2.0 * i for i in range(900, 0, -1)]
+        padded = netlog.together(older + secs, [None] * 900 + a, [None] * 900 + b, 4.0)
+        self.assertEqual(padded, alone)
+        self.assertAlmostEqual(alone[0], alone[1])   # half and half: no relationship either way
+
+    def test_one_long_overlap_is_one_occasion(self):
+        """The share counts readings, so one long outage can fill it. What
+        says how often the two were seen together is the count of occasions."""
+        secs = [2.0 * i for i in range(1000)]
+        a = [500 <= i < 508 for i in range(1000)]
+        b = [503 <= i < 512 for i in range(1000)]
+        self.assertEqual(netlog.together(secs, a, b, 4.0, gap_s=10.0)[2:], (1, 1))
+        for i in (100, 200, 300, 400):   # four more blips of a, on its own
+            a[i] = True
+        share, _, occasions, shared = netlog.together(secs, a, b, 4.0, gap_s=10.0)
+        self.assertAlmostEqual(share, 7 / 12)          # still most of its bad readings
+        self.assertEqual((occasions, shared), (5, 1))  # but only one time out of five
 
     def _log(self, tmp):
         start = dt.datetime(2026, 3, 1, 20, 0, 0)
@@ -637,6 +799,71 @@ class SummaryTests(unittest.TestCase):
         timeline = [l for l in text.splitlines() if l.startswith("wifi_cam_ms") and "X" in l][0]
         self.assertEqual(timeline.count("X"), 4)  # 20 lost rows at 6 rows per character
         self.assertIn("wifi_router_ms", text.split("by 1-minute block")[1])
+
+    def test_a_probe_that_never_ran_is_not_counted_as_loss(self):
+        """NOIP and ERR mean nothing was measured. Counted as lost, they made
+        an adapter without an address look like a dead target and tied
+        unrelated columns together. A resolver's error answer is a failed
+        lookup, and is said to be one."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = []
+            for i in range(100):
+                off = 30 <= i < 35
+                rows.append(["2026-03-01 20:%02d:%02d" % divmod(2 * i, 60), "NOIP" if off else 1,
+                             "ERR" if off else 4, "FAIL" if off else 7])
+            _write_log(tmp, "ping_x.csv", ["timestamp", "wifi_router_ms", "wifi_camera_ms", "dns_router_ms"], rows)
+            out = io.StringIO()
+            stats = netlog.summarize([tmp], out=out)
+        text = out.getvalue()
+        self.assertEqual((stats["wifi_router_ms"]["n"], stats["wifi_router_ms"]["lost"]), (95, 0))
+        self.assertEqual(stats["wifi_camera_ms"]["bad_pct"], 0)
+        self.assertEqual(stats["dns_router_ms"]["lost"], 5)
+        self.assertIn("not probed, so left out of the figures above:", text)
+        self.assertRegex(text, r"wifi_router_ms +5 rounds NOIP")
+        self.assertRegex(text, r"wifi_camera_ms +5 rounds ERR")
+        self.assertIn("error replies, counted as lost above:", text)
+        self.assertRegex(text, r"dns_router_ms +5 rounds FAIL")
+        self.assertIn("no two columns go bad together", text)
+        timeline = [l for l in text.splitlines() if l.startswith("wifi_router_ms") and "....-" in l][0]
+        self.assertEqual(timeline.count("-"), 5)   # still visible, just not as loss
+
+    def test_bad_readings_during_a_speed_check_are_pointed_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_log(tmp, "ping_x.csv", ["timestamp", "router_ms", "internet_ms", "speed_active"],
+                       [["2026-03-01 20:00:%02d" % (2 * i), 1, 350 if 10 <= i < 16 else 20, int(10 <= i < 16)]
+                        for i in range(30)])
+            out = io.StringIO()
+            netlog.summarize([tmp], out=out)
+        self.assertIn("while a speed check was running", out.getvalue())
+        self.assertRegex(out.getvalue(), r"internet_ms +6 of its 6")
+        self.assertNotRegex(out.getvalue(), r"router_ms +0 of")
+
+    def test_a_single_overlap_is_called_a_possible_coincidence(self):
+        """Two unrelated devices that each blip once a day and happen to
+        overlap used to read as "88% of the time (0% expected by chance)"."""
+        start = dt.datetime(2026, 3, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_log(tmp, "ping_x.csv", ["timestamp", "tv_ms", "printer_ms"],
+                       [[(start + dt.timedelta(seconds=2 * i)).strftime("%Y-%m-%d %H:%M:%S"),
+                         "TIMEOUT" if 2000 <= i < 2008 else 4, "TIMEOUT" if 2003 <= i < 2012 else 6]
+                        for i in range(4000)])
+            out = io.StringIO()
+            netlog.summarize([tmp], out=out)
+        self.assertIn("1 of 1 separate occasion, which could be coincidence", out.getvalue())
+        self.assertNotIn("expected by chance", out.getvalue())
+
+    def test_last_means_the_same_window_for_both_logs(self):
+        """--last counted back from each log's own final row, so a speed log
+        that ended two days earlier was shown beside the newest latency rows."""
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_log(tmp, "ping_x.csv", ["timestamp", "a_ms"],
+                       [["2026-03-03 10:%02d:00" % i, 5] for i in range(40)])
+            _write_log(tmp, "speed_x.csv", ["timestamp", "down_mbps", "up_mbps"],
+                       [["2026-03-01 10:%02d:00" % i, 300, 40] for i in range(40)])
+            out = io.StringIO()
+            netlog.summarize([tmp], last="30m", out=out)
+        self.assertIn("latency  2026-03-03 10:09:00", out.getvalue())
+        self.assertNotIn("speed checks", out.getvalue())
 
     def test_time_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
