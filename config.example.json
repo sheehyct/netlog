@@ -18,6 +18,6 @@
   ],
   "dns_query": "example.com",
   "wifi": true,
-  "speed": {"every": 600},
+  "speed": null,
   "keep_awake": false
 }

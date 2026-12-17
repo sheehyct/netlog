@@ -36,10 +36,13 @@ import threading
 import time
 import urllib.parse
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 SYSTEM = platform.system()  # "Windows", "Linux" or "Darwin"
-LOST = ("TIMEOUT", "ERR", "NOIP", "FAIL")  # non-numeric cell values
+# Non-numeric cell values. The two groups must stay apart: only the first says
+# anything about the target.
+LOST = ("TIMEOUT", "FAIL")  # the probe ran and got no usable answer
+NOT_RUN = ("NOIP", "ERR")   # the probe never ran, so nothing was measured
 SLOW_MS = 100.0
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
@@ -245,12 +248,33 @@ def parse_ping(output):
     return None
 
 
+_NOT_SENT_RE = re.compile(r"general failure|transmit failed|could not find host", re.I)
+
+
+def ping_not_sent(rc, output, system=None):
+    """True when ping gave up before waiting for the target: a name that does
+    not resolve, no route, an adapter that is not there. That is a fault on
+    this machine and must not be logged as the target failing to answer.
+
+    Linux and macOS say so in the exit code. Windows exits 1 either way, so
+    there it is read from the (English) text.
+    """
+    system = system or SYSTEM
+    if system == "Windows":
+        return bool(_NOT_SENT_RE.search(output))
+    if system == "Darwin":
+        return rc not in (None, 0, 2)
+    return rc == 2
+
+
 def ping_once(host, timeout=1.0, src_ip=None, iface=None):
     rc, out = _run(ping_cmd(host, timeout, src_ip, iface), timeout + 2)
     if rc == -1:
         return "ERR"
     v = parse_ping(out)
-    return "TIMEOUT" if v is None else v
+    if v is None:
+        return "ERR" if ping_not_sent(rc, out) else "TIMEOUT"
+    return v
 
 
 def _ping_probe(host, timeout, source, sources):
@@ -409,6 +433,51 @@ def wifi_state():
         return {}
     _, out = _run([iw, "dev", m.group(1), "link"], 5)
     return parse_iw_link(out)
+
+
+def wifi_withheld():
+    """A sentence to print when Windows is keeping the Wi-Fi details back, else None.
+
+    From Windows 11 24H2 on, `netsh wlan` answers with a notice about location
+    permission instead of the link details until Location services are on.
+    The Wi-Fi columns stay blank in that case and nothing else says why.
+    """
+    if SYSTEM != "Windows":
+        return None
+    _, out = _run(["netsh", "wlan", "show", "interfaces"], 5)
+    if "location" in out.lower() and not parse_netsh_wlan(out):
+        return ("Windows is holding the Wi-Fi details back until Location services are on "
+                "(Settings > Privacy & security > Location, including desktop apps)")
+    return None
+
+
+def _sysctl(name):
+    try:
+        with open("/proc/sys/" + name) as fh:
+            return int(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def arp_note(sources):
+    """A warning for Linux machines probing out of two adapters, else None.
+
+    By default Linux answers ARP for any of its addresses on every adapter.
+    A device on the network can then learn the wrong adapter for an address
+    and send its replies there, where the probe tied to the other adapter
+    never sees them. That source shows loss that did not happen.
+    """
+    names = [s["interface"] for s in sources if s.get("interface")]
+    if SYSTEM != "Linux" or len(names) < 2:
+        return None
+    everywhere = _sysctl("net/ipv4/conf/all/arp_ignore")
+    if everywhere is None:
+        return None
+    if all(max(everywhere, _sysctl("net/ipv4/conf/%s/arp_ignore" % n) or 0) >= 1 for n in names):
+        return None
+    return ("note: if these adapters are on the same network, Linux answers ARP for either address on both, "
+            "and a source can then show loss that is not real. To stop that:\n"
+            "      sudo sysctl -w net.ipv4.conf.all.arp_ignore=1 net.ipv4.conf.all.arp_announce=2")
 
 
 class WifiPoller:
@@ -669,6 +738,12 @@ def validate(cfg):
     for item in cfg["sources"]:
         if not isinstance(item, dict) or not item.get("name") or not (item.get("ip") or item.get("interface")):
             raise SystemExit("each source needs a name and an ip or an interface")
+        if SYSTEM != "Windows" and not item.get("interface"):
+            # Only Windows picks the adapter from the source address. Elsewhere the
+            # packet leaves by the default route whatever address it carries, and
+            # the column would describe the wrong adapter.
+            raise SystemExit("source %s is given as an address. On Linux and macOS use the interface name "
+                             "(eth0, wlan0, en0 ...): an address there does not choose the adapter" % item["name"])
     for kind in ("targets", "sources", "dns"):
         for item in cfg[kind]:
             if not NAME_RE.match(str(item["name"])):
@@ -733,7 +808,7 @@ class Events:
         self.path, self.out = path, out
         self.start_after, self.clear_after = start_after, clear_after
         self.active = {}
-        self._bad, self._good, self._lock = {}, {}, threading.Lock()
+        self._run, self._good, self._lock = {}, {}, threading.Lock()
 
     def say(self, when, text):
         line = "%s  %s" % (when.strftime("%Y-%m-%d %H:%M:%S"), text)
@@ -747,26 +822,31 @@ class Events:
 
     def check(self, when, key, label, is_bad, value=None, unit="", clear_after=None):
         if is_bad:
-            self._bad[key] = self._bad.get(key, 0) + 1
             self._good[key] = 0
-            cur = self.active.get(key)
             number = value if isinstance(value, (int, float)) else 0
+            cur = self.active.get(key)
             if cur:
                 cur["last"], cur["peak"] = when, max(cur["peak"], number)
-            elif self._bad[key] >= self.start_after:
-                self.active[key] = {"start": when, "last": when, "peak": number}
+                return
+            # The readings that lead up to an event belong to it: the first
+            # one is often the worst, and it is when the trouble began.
+            run = self._run.setdefault(key, {"start": when, "peak": number, "n": 0})
+            run["n"], run["peak"] = run["n"] + 1, max(run["peak"], number)
+            if run["n"] >= self.start_after:
+                del self._run[key]
+                self.active[key] = {"start": run["start"], "last": when, "peak": run["peak"], "label": label}
                 self.say(when, "event detected - %s%s" % (
                     label, "" if value is None else ": %s%s" % (value, unit)))
             return
-        self._bad[key] = 0
+        self._run.pop(key, None)
         cur = self.active.get(key)
         if not cur:
             return
         self._good[key] = self._good.get(key, 0) + 1
         if self._good[key] >= (clear_after or self.clear_after):
             worst = ", worst %s%s" % (_fmt(cur["peak"]), unit) if cur["peak"] else ""
-            self.say(when, "cleared - %s (lasted about %s%s)" % (
-                label, _span((cur["last"] - cur["start"]).total_seconds()), worst))
+            self.say(when, "cleared - %s (lasted about %s%s)" % (  # the words it was reported under
+                cur["label"], _span((cur["last"] - cur["start"]).total_seconds()), worst))
             del self.active[key]
 
 
@@ -775,10 +855,14 @@ def watch_row(events, when, row, columns, slow_ms, history, last):
     for col in columns:
         value = row.get(col)
         if value == "NOIP":
-            continue
+            continue  # reported once per source by the caller, not once per column
+        events.check(when, col + ".err", "probe could not run, " + col, value == "ERR")
+        if value == "ERR":
+            continue  # nothing was measured, so it is neither a reply nor a loss
         lost = value in LOST
         slow = isinstance(value, (int, float)) and value > slow_ms
-        events.check(when, col + ".lost", "no reply, " + col, lost)
+        # FAIL is a resolver that answered with an error, which is not silence.
+        events.check(when, col + ".lost", ("error reply, " if value == "FAIL" else "no reply, ") + col, lost)
         if not lost:  # a lost reading says nothing about whether replies are still slow
             events.check(when, col + ".slow", "slow, " + col, slow, value if slow else None, " ms")
         # Scattered bad readings never make two in a row, so count them over
@@ -833,8 +917,11 @@ class CsvLog:
 
     def close(self):
         if self._fh is not None:
-            self._fh.close()
-            self._fh = None
+            fh, self._fh = self._fh, None
+            try:
+                fh.close()
+            except OSError:
+                pass  # a full disk fails here too; the write that failed first is the one to report
 
 
 def run_round(pool, probes, timeout):
@@ -873,6 +960,12 @@ def cmd_run(cfg, duration=None, verbose=False, stop=None, out=None):
     if cfg["interval"] < cfg["timeout"] + 0.5:
         print("note: interval is close to the timeout, so a lost probe will delay the next round",
               file=out, flush=True)
+    withheld = wifi_withheld() if wifi else None
+    if withheld:
+        print("note: the Wi-Fi columns will be blank. " + withheld, file=out, flush=True)
+    note = arp_note(cfg["sources"])
+    if note:
+        print(note, file=out, flush=True)
     events.say(dt.datetime.now(), "logger started: %s every %gs to %s (Ctrl+C to stop)" % (
         ", ".join(c for c, _ in probes), cfg["interval"], os.path.abspath(cfg["out_dir"])))
 
@@ -920,6 +1013,15 @@ def cmd_run(cfg, duration=None, verbose=False, stop=None, out=None):
                 stop.wait(delay)
     except KeyboardInterrupt:
         pass
+    except Exception as exc:
+        # Unattended, the console may be gone by the time anyone looks, so the
+        # reason has to be in events.log.
+        try:
+            events.say(dt.datetime.now(), "logger stopped by an error after %d rows: %s: %s" % (
+                rows, type(exc).__name__, exc))
+        except Exception:
+            pass
+        raise
     finally:
         stop.set()
         pool.shutdown(wait=False)
@@ -940,6 +1042,9 @@ def cmd_check(cfg, out=None):
     for s in cfg["sources"]:
         print("source %-10s %s%s" % (s["name"], sources.ip(s) or "no address",
               " (%s)" % s["interface"] if s.get("interface") else ""), file=out)
+    note = arp_note(cfg["sources"])
+    if note:
+        print(note, file=out)
     probes = build_probes(cfg, sources)
     with cf.ThreadPoolExecutor(max_workers=len(probes) + 1) as pool:
         row = run_round(pool, probes, cfg["timeout"])
@@ -949,7 +1054,7 @@ def cmd_check(cfg, out=None):
     if cfg["wifi"]:
         state = wifi_state()
         print("wifi: " + (", ".join("%s=%s" % (f, state[f]) for f in WIFI_FIELDS if state.get(f))
-                          or "no information on this system"), file=out)
+                          or wifi_withheld() or "no information on this system"), file=out)
     if cfg["speed"]:
         for col, value in speed_round(cfg, sources).items():
             print("%-*s  %s" % (width, col, value), file=out)
@@ -966,7 +1071,8 @@ def _parse_time(text):
 
 
 def _cell(value):
-    """float for a reading, inf for a lost probe, None for blank or text."""
+    """float for a reading, inf for a lost probe, None for anything that is
+    not a measurement: blank, text, or a probe that never ran (NOIP, ERR)."""
     if value is None:
         return None
     value = value.strip()
@@ -976,6 +1082,10 @@ def _cell(value):
         return float(value)
     except ValueError:
         return None
+
+
+def _marker(value, markers):
+    return (value or "").strip().startswith(markers)
 
 
 def read_logs(paths):
@@ -1020,7 +1130,7 @@ def latency_columns(rows):
         if n in _NOT_LATENCY or n.startswith("wifi_"):
             continue
         cells = [r.get(n) for r in rows if (r.get(n) or "").strip()]
-        if cells and all(_cell(c) is not None for c in cells):
+        if cells and all(_cell(c) is not None or _marker(c, NOT_RUN) for c in cells):
             found.append(n)
     return found
 
@@ -1044,18 +1154,58 @@ def column_stats(values, slow_ms=SLOW_MS):
             "p99": percentile(nums, 0.99), "max": nums[-1] if nums else None}
 
 
-def together(bad_a, bad_b, window):
-    """How often b is bad within +-window rows of a bad a, against how often
-    that happens at any row. Returns (share, baseline) as fractions, or None."""
-    n = len(bad_b)
-    prefix = [0]
-    for x in bad_b:
-        prefix.append(prefix[-1] + (1 if x else 0))
-    near = [prefix[min(n, i + window + 1)] - prefix[max(0, i - window)] > 0 for i in range(n)]
-    hits = [near[i] for i in range(n) if bad_a[i]]
-    if not hits or not n:
+def near(secs, flags, window_s):
+    """For every row, whether a flagged row lies within window_s seconds of it.
+
+    secs must be ascending. This works on time and not on row counts, so two
+    rows either side of a logging gap are not mistaken for neighbours.
+    """
+    marks = [t for t, f in zip(secs, flags) if f]
+    out, lo = [], 0
+    for t in secs:
+        while lo < len(marks) and marks[lo] < t - window_s:
+            lo += 1
+        out.append(lo < len(marks) and marks[lo] <= t + window_s)
+    return out
+
+
+def together(secs, bad_a, bad_b, window_s=4.0, gap_s=10.0):
+    """When a is bad, how often b is bad within window_s seconds, against how
+    often that is true of any reading.
+
+    secs is each row's time in seconds, ascending. bad_a and bad_b hold True,
+    False, or None where that column was not measured. Rows where either was
+    not measured count toward neither figure: otherwise older logs that never
+    had one of the columns would make the second figure look small and the
+    pair look related.
+
+    Returns (share, baseline, occasions, shared) or None if a was never bad
+    alongside a reading of b. occasions is how many separate times a went bad
+    (bad readings more than gap_s apart), and shared is how many of those had
+    b bad as well. The share counts readings, so one long outage can fill it
+    on its own; the occasions say how many independent times it was seen.
+    """
+    close = near(secs, bad_b, window_s)
+    rows = hits = base = bad = occasions = shared = 0
+    last, counted = None, False
+    for t, a, b, c in zip(secs, bad_a, bad_b, close):
+        if a is None or b is None:
+            continue
+        rows += 1
+        base += c
+        if a:
+            bad += 1
+            hits += c
+            if last is None or t - last > gap_s:
+                occasions += 1
+                counted = False
+            if c and not counted:
+                shared += 1
+                counted = True
+            last = t
+    if not bad:
         return None
-    return sum(hits) / len(hits), sum(near) / n
+    return hits / bad, base / rows, occasions, shared
 
 
 def _fmt(v):
@@ -1082,10 +1232,13 @@ def _pick_bucket(span_seconds):
     return 1440
 
 
-def _window(rows, since, until, last):
+def _window(rows, since, until, last, end=None):
+    """Rows inside the requested time window. `end` is the newest time across
+    everything loaded, so that "--last 30m" means the same half hour for the
+    latency log and the speed log."""
     if not rows:
         return rows
-    end = rows[-1]["_t"]
+    end = end or rows[-1]["_t"]
 
     def at(text):
         if re.fullmatch(r"\d{1,2}:\d{2}(:\d{2})?", text):
@@ -1118,7 +1271,8 @@ def summarize(paths, since=None, until=None, last=None, slow_ms=SLOW_MS, bucket=
         print(text, file=out)
 
     ping, speed = read_logs(paths)
-    ping, speed = _window(ping, since, until, last), _window(speed, since, until, last)
+    newest = max((rows[-1]["_t"] for rows in (ping, speed) if rows), default=None)
+    ping, speed = _window(ping, since, until, last, newest), _window(speed, since, until, last, newest)
     if not ping and not speed:
         say("no rows in that selection")
         return {}
@@ -1127,7 +1281,8 @@ def summarize(paths, since=None, until=None, last=None, slow_ms=SLOW_MS, bucket=
         cols = latency_columns(ping)
         if only:
             cols = [c for c in cols if any(o in c for o in only)]
-        series = {c: [_cell(r.get(c)) for r in ping] for c in cols}
+        cells = {c: [r.get(c) for r in ping] for c in cols}
+        series = {c: [_cell(v) for v in cells[c]] for c in cols}
         times = [r["_t"] for r in ping]
         steps = [(b - a).total_seconds() for a, b in zip(times, times[1:])]
         step = statistics.median(steps) if steps else 0.0
@@ -1144,6 +1299,27 @@ def summarize(paths, since=None, until=None, last=None, slow_ms=SLOW_MS, bucket=
                 width, c, st["n"], _fmt(st["median"]), _fmt(st["p95"]), _fmt(st["p99"]),
                 _fmt(st["max"]), st["slow"], st["lost"], st["bad_pct"]))
 
+        # Rounds where the probe never ran measured nothing about the target.
+        # They stay out of the figures above, but they are evidence about the
+        # logging machine, so they are listed rather than dropped.
+        for title, markers in (
+                ("not probed, so left out of the figures above:",
+                 (("NOIP", "the source adapter had no address"), ("ERR", "the probe could not run"))),
+                ("error replies, counted as lost above:",
+                 (("FAIL", "the resolver answered, but with an error"),))):
+            lines = []
+            for c in cols:
+                for marker, meaning in markers:
+                    count = sum(1 for v in cells[c] if _marker(v, marker))
+                    if count:
+                        lines.append("  %-*s %d round%s %s (%s)" % (
+                            width, c, count, "" if count == 1 else "s", marker, meaning))
+            if lines:
+                say()
+                say(title)
+                for line in lines:
+                    say(line)
+
         # The logger itself stopping (sleep, reboot, closed window) is not a network fault.
         limit = max(10.0, 5 * step)
         gaps = [(times[i], times[i + 1]) for i, s in enumerate(steps) if s > limit]
@@ -1154,19 +1330,34 @@ def summarize(paths, since=None, until=None, last=None, slow_ms=SLOW_MS, bucket=
                 say("  %s to %s  (%s)" % (a.strftime("%m-%d %H:%M:%S"), b.strftime("%m-%d %H:%M:%S"),
                                           _span((b - a).total_seconds())))
 
-        bad = {c: [v is not None and (v == math.inf or v > slow_ms) for v in series[c]] for c in cols}
-        marks = {c: ["" if v is None else "X" if v == math.inf else "!" if v > slow_ms else "."
-                     for v in series[c]] for c in cols}
+        # True, False, or None where nothing was measured.
+        bad = {c: [None if v is None else v == math.inf or v > slow_ms for v in series[c]] for c in cols}
+        count_bad = {c: sum(1 for x in bad[c] if x) for c in cols}
+        marks = {c: [("-" if _marker(raw, NOT_RUN) else "") if v is None
+                     else "X" if v == math.inf else "!" if v > slow_ms else "."
+                     for raw, v in zip(cells[c], series[c])] for c in cols}
+
+        # A speed check loads the line on purpose, so slow readings during one
+        # may be the check itself. Counted, not explained.
+        busy = [(r.get("speed_active") or "").strip() == "1" for r in ping]
+        during = [(c, sum(1 for b, x in zip(busy, bad[c]) if b and x)) for c in cols]
+        if any(n for _, n in during):
+            say()
+            say("slow or lost while a speed check was running (the check loads the line itself):")
+            for c, n in during:
+                if n:
+                    say("  %-*s %d of its %d" % (width, c, n, count_bad[c]))
+
         if cols:
             say()
             per = max(1, math.ceil(len(ping) / 100))
-            say("timeline, %s per character (. ok  ! over %g ms  X lost, worst shown)" % (
+            say("timeline, %s per character (. ok  ! over %g ms  X lost  - not probed, worst shown)" % (
                 _span(per * step) if step else "1 row", slow_ms))
             for c in cols:
                 line = ""
                 for i in range(0, len(ping), per):
                     chunk = marks[c][i:i + per]
-                    line += "X" if "X" in chunk else "!" if "!" in chunk else "." if "." in chunk else " "
+                    line += next((m for m in "X!-." if m in chunk), " ")
                 say("%-*s %s" % (width, c, line))
             say("%-*s %s%s" % (width, "", times[0].strftime("%H:%M"),
                                times[-1].strftime("%H:%M").rjust(max(6, math.ceil(len(ping) / per) - 5))))
@@ -1190,24 +1381,28 @@ def summarize(paths, since=None, until=None, last=None, slow_ms=SLOW_MS, bucket=
                     line += " %*s" % (cell, text)
                 say(line)
 
-        rows_near = max(1, int(round(window_s / step))) if step else 1
+        secs = [(t - times[0]).total_seconds() for t in times]
         pairs = []
         for a in cols:
-            if sum(bad[a]) < 5:
+            if count_bad[a] < 5:
                 continue
             for b in cols:
-                if a == b or sum(bad[b]) < 5:
+                if a == b or count_bad[b] < 5:
                     continue
-                res = together(bad[a], bad[b], rows_near)
+                res = together(secs, bad[a], bad[b], window_s, limit)
                 if res and res[0] - res[1] >= 0.15 and res[0] >= 1.5 * res[1]:
-                    pairs.append((res[0] / max(res[1], 1e-9), a, b, res))
+                    # Pairs seen on several separate occasions first: one overlap proves little.
+                    pairs.append((res[3] >= 3, res[0] / max(res[1], 1e-9), a, b, res))
         if len(cols) > 1:
             say()
             if pairs:
                 say("go bad together (within %gs of each other):" % window_s)
-                for _, a, b, (share, base) in sorted(pairs, reverse=True)[:12]:
-                    say("  when %s is bad, %s is too %.0f%% of the time (%.0f%% expected by chance)" % (
-                        a, b, 100 * share, 100 * base))
+                for _, _, a, b, (share, base, occasions, shared) in sorted(pairs, reverse=True)[:12]:
+                    say("  when %s is bad, %s is too %.0f%% of the time (%s at any moment; %d of %d separate "
+                        "occasion%s%s)" % (
+                            a, b, 100 * share, "under 1%" if base < 0.005 else "%.0f%%" % (100 * base),
+                            shared, occasions, "" if occasions == 1 else "s",
+                            "" if shared >= 3 else ", which could be coincidence"))
             else:
                 say("no two columns go bad together more often than chance")
 
@@ -1259,7 +1454,8 @@ def _probe_flags(p):
     p.add_argument("-t", "--target", action="append", metavar="NAME=HOST",
                    help="host to ping; repeat for more (default: gateway and 1.1.1.1)")
     p.add_argument("-s", "--source", action="append", metavar="NAME=ADAPTER",
-                   help="send every ping out of this adapter too; an interface name or an IPv4 address")
+                   help="send every ping out of this adapter too; an interface name "
+                        "(on Windows its IPv4 address also works)")
     p.add_argument("--dns", action="append", metavar="NAME=SERVER", help="resolver to time lookups against")
     p.add_argument("--dns-query", help="name to look up (default example.com)")
     p.add_argument("--timeout", type=float, help="seconds to wait for a reply (default 1)")
