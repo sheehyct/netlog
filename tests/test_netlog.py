@@ -465,6 +465,15 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["speed"]["every"], 300)
         self.assertEqual(cfg["speed"]["up_bytes"], netlog.SPEED_DEFAULTS["up_bytes"])
 
+    def test_config_with_byte_order_mark(self):
+        # Windows PowerShell 5's Set-Content -Encoding utf8 starts the file with a BOM.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "c.json")
+            with open(path, "wb") as fh:
+                fh.write(b"\xef\xbb\xbf" + json.dumps({"interval": 7}).encode("utf-8"))
+            cfg = _config(config=path)
+        self.assertEqual(cfg["interval"], 7)
+
     def test_example_config_is_valid(self):
         path = os.path.join(os.path.dirname(os.path.abspath(netlog.__file__)), "config.example.json")
         cfg = _config(config=path)

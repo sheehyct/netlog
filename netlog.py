@@ -681,7 +681,9 @@ def build_config(args):
     path = getattr(args, "config", None)
     if path:
         try:
-            with open(path, encoding="utf-8") as fh:
+            # utf-8-sig also reads a file that starts with a byte-order mark,
+            # which Windows PowerShell 5 writes with Set-Content -Encoding utf8.
+            with open(path, encoding="utf-8-sig") as fh:
                 user = json.load(fh)
         except (OSError, ValueError) as exc:
             raise SystemExit("cannot read config %s: %s" % (path, exc))
